@@ -1,0 +1,14 @@
+Teleport is an application developed by the ITL Team.
+When creating the application, tester Pavel liked to send surveys with prison riddles, where each choice was difficult. He also liked to send push notifications with the text "Sasha suck azazaza"
+
+Application description
+Collaboration
+Send an invitation to your employee to join the company and use the tools to contact the IT, HR, Administrative departments and much more
+
+I need
+Automate the request for replacement of technical equipment for employees, ordering the necessary tools for work, dynamically customize sections, forms and reports that employees will use.
+
+HR and vacancies
+Create an information section with open vacancies in the company or add an informational notification from your HR for the entire company.
+
+Forms and reports Use the convenient designer to create new sections and reports. The tool will allow you to create an information block, a form for reports, a form for documents, a block for comments and complaints, or simply a request to the required section in the company.

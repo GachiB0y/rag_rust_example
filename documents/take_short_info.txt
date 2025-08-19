@@ -1,0 +1,7 @@
+Full Application Description: Take Short
+
+Take Short is an innovative application designed for sports enthusiasts who play on the court. The essence of the app is that you can, with a single press of a button installed on the court, initiate the creation of a replay video of key moments lasting 30 or 45 seconds (the duration may vary). The button sends a signal to the camera, which records the clip and sends it to the server. The server, in turn, uploads the video to the application, allowing ALL players to watch their best moments or analyze the game at ANY TIME on their smartphone.
+
+The application supports real-time mode, providing instant access to high-quality recordings. It is ideal for players, coaches, and even fans who want to save and share bright episodes. The simplicity of use and unique technology make Take Short an indispensable tool for the sports community. Start capturing your best moments today!
+
+The project’s code name within the team is Cam Short.
