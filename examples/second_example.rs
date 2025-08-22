@@ -77,21 +77,34 @@ async fn main() -> Result<(), anyhow::Error> {
     existing_hashes.extend(points);
 
     // Проверка файлов и подготовка точек для вставки
-    for (i, pdf_path) in pdf_files.iter().enumerate() {
+    let mut chunk_id = 0u64;
+    for pdf_path in pdf_files.iter() {
         let content = load_pdf_content(pdf_path).context(format!("Failed to load {}", pdf_path))?;
         let file_hash = compute_sha256(&content);
-        let payload: Payload = serde_json::json!({
-            "file": pdf_path.to_string(),
-            "hash": file_hash.clone(),
-        })
-        .try_into()?;
 
-        // Проверяем, нужно ли обновить или добавить точку
-        if !existing_hashes.iter().any(|(_, hash)| hash == &file_hash) {
-            let embedding = get_embedding(&http_client, &content).await?;
-            points_to_upsert.push(PointStruct::new(i as u64, embedding, payload));
+        // Разбиваем текст на чанки
+        let chunks = split_into_chunks(&content, 200, 50); // 200 слов на чанк, перекрытие 50 слов
+
+        for (chunk_index, chunk) in chunks.iter().enumerate() {
+            let chunk_hash = compute_sha256(&format!("{}_{}", file_hash, chunk_index));
+
+            let payload: Payload = serde_json::json!({
+                "file": pdf_path.to_string(),
+                "chunk_index": chunk_index,
+                "hash": chunk_hash.clone(),
+                "content": chunk.clone(), // Сохраняем текст чанка в payload
+            })
+            .try_into()?;
+
+            // Проверяем, нужно ли обновить или добавить точку
+            if !existing_hashes.iter().any(|(_, hash)| hash == &chunk_hash) {
+                let embedding = get_embedding(&http_client, chunk).await?;
+                points_to_upsert.push(PointStruct::new(chunk_id, embedding, payload));
+            }
+
+            documents.push(chunk.clone());
+            chunk_id += 1;
         }
-        documents.push(content);
     }
 
     // Удаление точек для удалённых файлов
@@ -157,17 +170,22 @@ async fn main() -> Result<(), anyhow::Error> {
                     .get("file")
                     .and_then(|v| v.as_str())
                     .map_or("unknown".to_string(), |v| v.to_string());
-                sources.push(file.clone());
-                let id = if let Some(PointIdOptions::Num(num)) = point
-                    .id
-                    .as_ref()
-                    .and_then(|id| id.point_id_options.as_ref())
-                {
-                    *num
-                } else {
-                    0 // Fallback ID, если не num
-                };
-                documents[id as usize].as_str()
+
+                let chunk_index = point
+                    .payload
+                    .get("chunk_index")
+                    .and_then(|v| v.as_integer())
+                    .unwrap_or(0);
+
+                sources.push(format!("{} (chunk {})", file, chunk_index));
+
+                // Берем текст прямо из payload, а не из массива documents
+                point
+                    .payload
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&"No content".to_string())
+                    .to_string()
             })
             .collect::<Vec<_>>()
             .join("\n\n");
