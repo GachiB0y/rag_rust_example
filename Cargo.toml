@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+embed_anything = "0.6.4"
 reqwest = { version = "0.11", features = ["json"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -13,3 +14,6 @@ pdf-extract = "0.7.3"
 hnsw_rs = "0.2.0"
 qdrant-client = "1.15.0"
 sha2 = "0.10"
+pdfium-render = "0.8.35"
+hf-hub = "0.4.3"
+
