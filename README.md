@@ -183,3 +183,9 @@ docker run -p 6333:6333 -p 6334:6334 \
 ```bash
 cargo run --example second_example
 ```
+
+или
+
+```bash
+cargo run --example first_example
+```

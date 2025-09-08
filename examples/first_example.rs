@@ -18,9 +18,9 @@ use std::{fs, path::Path, path::PathBuf};
 use tokio::io::{self, AsyncBufReadExt};
 // Функция для загрузки датасета UFO-ColPali с HuggingFace Hub
 use base64::Engine;
-
-// Добавляем импорты для HuggingFace Hub
-use hf_hub::api::tokio::Api;
+use base64::{Engine as _, engine::general_purpose};
+use std::collections::HashSet;
+use std::io::{Read, Write};
 
 // Структура для ответа от Mistral
 #[derive(Serialize, Deserialize)]
@@ -34,6 +34,40 @@ struct Embeddings {
     original: Vec<Vec<f32>>,
     mean_pooling_rows: Vec<Vec<f32>>,
     mean_pooling_columns: Vec<Vec<f32>>,
+}
+
+// Добавьте функцию для вычисления хеша файла по содержимому
+fn compute_sha256_file(path: &str) -> Result<String, anyhow::Error> {
+    let mut file = std::fs::File::open(path)?;
+    let mut buffer = Vec::new();
+    file.read_to_end(&mut buffer)?;
+
+    let mut hasher = Sha256::new();
+    hasher.update(&buffer);
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+// Функции для работы с кэшем обработанных файлов
+fn load_processed_cache() -> Result<HashSet<String>, anyhow::Error> {
+    let cache_path = "ufo_dataset/processed_cache.json";
+    if std::path::Path::new(cache_path).exists() {
+        let content = std::fs::read_to_string(cache_path)?;
+        let cache: HashSet<String> = serde_json::from_str(&content).unwrap_or_default();
+        println!("Загружен кэш с {} обработанными файлами", cache.len());
+        Ok(cache)
+    } else {
+        println!("Кэш не найден, создаем новый");
+        Ok(HashSet::new())
+    }
+}
+
+fn save_processed_cache(cache: &HashSet<String>) -> Result<(), anyhow::Error> {
+    let cache_path = "ufo_dataset/processed_cache.json";
+    let content = serde_json::to_string_pretty(cache)?;
+    let mut file = std::fs::File::create(cache_path)?;
+    file.write_all(content.as_bytes())?;
+    println!("Сохранен кэш с {} обработанными файлами", cache.len());
+    Ok(())
 }
 
 // Функция для загрузки датасета UFO-ColPali через HuggingFace Datasets API
@@ -355,10 +389,19 @@ async fn main() -> Result<(), anyhow::Error> {
     }
 
     // Step 3A: НОВЫЙ КОД - Загрузка и обработка UFO датасета
-    let image_paths = download_ufo_dataset(50).await?; // Загружаем 50 изображений
+    // let image_paths = download_ufo_dataset(50).await?; // Загружаем 50 изображений
+    let image_paths = vec![
+        "ufo_dataset/ufo_0000.jpg".to_string(),
+        "ufo_dataset/ufo_0001.jpg".to_string(),
+        "ufo_dataset/ufo_0228.jpg".to_string(),
+    ];
+
     let mut points_to_upsert = Vec::new();
     let mut existing_hashes: Vec<(u64, String)> = Vec::new();
+    // Загружаем кэш обработанных файлов
+    let mut processed_cache = load_processed_cache()?;
 
+    // Получаем существующие хеши из Qdrant
     let scroll_result = qdrant_client
         .scroll(
             ScrollPointsBuilder::new(collection_name)
@@ -380,15 +423,50 @@ async fn main() -> Result<(), anyhow::Error> {
         .collect::<Vec<_>>();
     existing_hashes.extend(points);
 
+    println!(
+        "Найдено {} существующих записей в Qdrant",
+        existing_hashes.len()
+    );
+
     let mut chunk_id = 0u64;
+    let mut new_processed_hashes = Vec::new();
 
     // Обработка изображений UFO датасета
     for image_path in image_paths.iter() {
-        let image_hash = compute_sha256(image_path);
+        // Вычисляем хеш содержимого файла
+        let image_hash = match compute_sha256_file(image_path) {
+            Ok(hash) => hash,
+            Err(e) => {
+                println!("Ошибка при чтении файла {}: {}", image_path, e);
+                continue;
+            }
+        };
+
         let image_name = Path::new(image_path)
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("unknown");
+
+        // ПРОВЕРЯЕМ КЭШИРОВАНИЕ: пропускаем если уже обработан
+        if processed_cache.contains(&image_hash) {
+            println!(
+                "⏭️  Пропускаем уже обработанный файл: {} (в локальном кэше)",
+                image_name
+            );
+            chunk_id += 1;
+            continue;
+        }
+
+        if existing_hashes.iter().any(|(_, hash)| hash == &image_hash) {
+            println!(
+                "⏭️  Пропускаем уже обработанный файл: {} (в Qdrant)",
+                image_name
+            );
+            // Добавляем в локальный кэш, чтобы в следующий раз не проверять Qdrant
+            processed_cache.insert(image_hash);
+            chunk_id += 1;
+            continue;
+        }
 
         let payload: Payload = serde_json::json!({
             "file": image_path.clone(),
@@ -399,34 +477,60 @@ async fn main() -> Result<(), anyhow::Error> {
         })
         .try_into()?;
 
-        if !existing_hashes.iter().any(|(_, hash)| hash == &image_hash) {
-            println!("Обрабатываем изображение: {}", image_name);
+        println!("🔄 Обрабатываем изображение: {}", image_name);
 
-            let embeddings: Embeddings =
-                embed_image_with_mean_pooling(&embedder, image_path).await?;
+        // Измеряем время обработки
+        let start_time = std::time::Instant::now();
+        let embeddings: Embeddings = embed_image_with_mean_pooling(&embedder, image_path).await?;
+        let processing_time = start_time.elapsed();
 
-            let mut named_vectors = NamedVectors::default();
-            named_vectors = named_vectors
-                .add_vector("original", Vector::new_multi(embeddings.original))
-                .add_vector(
-                    "mean_pooling_rows",
-                    Vector::new_multi(embeddings.mean_pooling_rows),
-                )
-                .add_vector(
-                    "mean_pooling_columns",
-                    Vector::new_multi(embeddings.mean_pooling_columns),
-                );
+        println!(
+            "⏱️  Время обработки {}: {:.2?}",
+            image_name, processing_time
+        );
 
-            let vectors = Vectors {
-                vectors_options: Some(qdrant_client::qdrant::vectors::VectorsOptions::Vectors(
-                    named_vectors,
-                )),
-            };
+        let mut named_vectors = NamedVectors::default();
+        named_vectors = named_vectors
+            .add_vector("original", Vector::new_multi(embeddings.original))
+            .add_vector(
+                "mean_pooling_rows",
+                Vector::new_multi(embeddings.mean_pooling_rows),
+            )
+            .add_vector(
+                "mean_pooling_columns",
+                Vector::new_multi(embeddings.mean_pooling_columns),
+            );
 
-            points_to_upsert.push(PointStruct::new(chunk_id, vectors, payload));
-        }
+        let vectors = Vectors {
+            vectors_options: Some(qdrant_client::qdrant::vectors::VectorsOptions::Vectors(
+                named_vectors,
+            )),
+        };
+
+        points_to_upsert.push(PointStruct::new(chunk_id, vectors, payload));
+        new_processed_hashes.push(image_hash);
 
         chunk_id += 1;
+    }
+
+    // Загрузка данных в Qdrant
+    if !points_to_upsert.is_empty() {
+        println!(
+            "📤 Загружаем {} новых точек в Qdrant...",
+            points_to_upsert.len()
+        );
+        qdrant_client
+            .upsert_points(UpsertPointsBuilder::new(collection_name, points_to_upsert))
+            .await?;
+        println!("✅ Данные успешно загружены в Qdrant!");
+
+        // Обновляем кэш только после успешной загрузки в Qdrant
+        for hash in new_processed_hashes {
+            processed_cache.insert(hash);
+        }
+        save_processed_cache(&processed_cache)?;
+    } else {
+        println!("ℹ️  Нет новых изображений для обработки - все уже в базе!");
     }
 
     // Step 3B: СТАРЫЙ КОД PDF - ЗАКОММЕНТИРОВАН
@@ -513,13 +617,13 @@ async fn main() -> Result<(), anyhow::Error> {
     */
 
     // Загрузка данных в Qdrant
-    if !points_to_upsert.is_empty() {
-        println!("Загружаем {} точек в Qdrant...", points_to_upsert.len());
-        qdrant_client
-            .upsert_points(UpsertPointsBuilder::new(collection_name, points_to_upsert))
-            .await?;
-        println!("Данные успешно загружены в Qdrant!");
-    }
+    // if !points_to_upsert.is_empty() {
+    //     println!("Загружаем {} точек в Qdrant...", points_to_upsert.len());
+    //     qdrant_client
+    //         .upsert_points(UpsertPointsBuilder::new(collection_name, points_to_upsert))
+    //         .await?;
+    //     println!("Данные успешно загружены в Qdrant!");
+    // }
 
     // Step 4: CLI для обработки запросов
     println!("\n=== UFO-ColPali RAG система готова! ===");
@@ -587,32 +691,150 @@ async fn main() -> Result<(), anyhow::Error> {
             .await?;
 
         // Формирование результатов
+        // let mut sources = Vec::new();
+        // let context = search_result
+        //     .result
+        //     .iter()
+        //     .map(|point| {
+        //         let image_name = point
+        //             .payload
+        //             .get("image_name")
+        //             .and_then(|v| v.as_str())
+        //             .map_or("unknown".to_string(), |s| s.to_string());
+        //         let score = point.score;
+        //         sources.push(format!("{} (score: {:.4})", image_name, score));
+        //         format!("Image: {} (relevance: {:.4})", image_name, score)
+        //     })
+        //     .collect::<Vec<_>>()
+        //     .join("\n");
+
+        // let prompt = format!(
+        //     "You are an assistant that analyzes UFO-related images and documents.\n\nRelevant images found:\n{}\n\nUser question: {}\n\nBased on the found images, provide information about UFO sightings and related phenomena.",
+        //     context, query
+        // );
+
+        // // Запрос к Mistral
+        // let response = get_completion(&http_client, &prompt).await?;
+        // println!("\nОтвет: {}", response);
+        // println!("Найденные изображения: {:?}", sources);
+        // println!("\nВведите следующий запрос (или 'exit' для выхода):");
+
         let mut sources = Vec::new();
-        let context = search_result
-            .result
-            .iter()
-            .map(|point| {
-                let image_name = point
-                    .payload
-                    .get("image_name")
-                    .and_then(|v| v.as_str())
-                    .map_or("unknown".to_string(), |s| s.to_string());
-                let score = point.score;
-                sources.push(format!("{} (score: {:.4})", image_name, score));
-                format!("Image: {} (relevance: {:.4})", image_name, score)
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        println!("\n🔍 Найденные релевантные изображения:");
 
-        let prompt = format!(
-            "You are an assistant that analyzes UFO-related images and documents.\n\nRelevant images found:\n{}\n\nUser question: {}\n\nBased on the found images, provide information about UFO sightings and related phenomena.",
-            context, query
-        );
+        for (i, point) in search_result.result.iter().enumerate() {
+            let image_name = point
+                .payload
+                .get("image_name")
+                .and_then(|v| v.as_str())
+                .map_or("unknown", |v| v);
 
-        // Запрос к Mistral
-        let response = get_completion(&http_client, &prompt).await?;
-        println!("\nОтвет: {}", response);
-        println!("Найденные изображения: {:?}", sources);
+            let image_path = point
+                .payload
+                .get("file")
+                .and_then(|v| v.as_str())
+                .map_or("unknown", |v| v);
+
+            let score = point.score;
+            sources.push(format!("{} (score: {:.4})", image_name, score));
+
+            println!("{}. {} (релевантность: {:.4})", i + 1, image_name, score);
+            println!("   Путь: {}", image_path);
+        }
+
+        // // Показываем топ результат пользователю
+        // if let Some(top_result) = search_result.result.first() {
+        //     if let Some(image_path) = top_result.payload.get("file").and_then(|v| v.as_str()) {
+        //         println!("\n📖 Открываю наиболее релевантную страницу...");
+
+        //         // Открываем изображение в системном просмотрщике (macOS)
+        //         let output = std::process::Command::new("open").arg(image_path).output();
+
+        //         match output {
+        //             Ok(_) => println!("✅ Изображение открыто: {}", image_path),
+        //             Err(e) => println!("❌ Не удалось открыть изображение: {}", e),
+        //         }
+
+        //         // Копируем результаты в папку для удобства
+        //         let result_dir = PathBuf::from("search_results");
+        //         tokio::fs::create_dir_all(&result_dir).await?;
+
+        //         for (i, point) in search_result.result.iter().take(3).enumerate() {
+        //             if let Some(src_path) = point.payload.get("file").and_then(|v| v.as_str()) {
+        //                 if let Some(img_name) =
+        //                     point.payload.get("image_name").and_then(|v| v.as_str())
+        //                 {
+        //                     let dest_path =
+        //                         result_dir.join(format!("result_{}_{}", i + 1, img_name));
+        //                     if let Err(e) = tokio::fs::copy(src_path, &dest_path).await {
+        //                         println!("   Не удалось скопировать {}: {}", src_path, e);
+        //                     } else {
+        //                         println!("   📋 Скопировано в: {}", dest_path.display());
+        //                     }
+        //                 }
+        //             }
+        //         }
+        //     }
+        // }
+
+        // // Формируем context для LLM с информацией о найденных изображениях
+        // let context = format!(
+        //     "Found {} relevant document images based on visual similarity:\n{}",
+        //     sources.len(),
+        //     sources.join("\n")
+        // );
+
+        // let prompt = format!(
+        //     "You are an assistant analyzing historical UFO documents. Based on visual similarity search in a UFO document database, I found these relevant pages:\n\n{}\n\nUser question: {}\n\nNote: These document pages were found as visually most similar to your query. The first result has the highest relevance score. Please provide analysis based on what would typically be found in such historical UFO documents from the 1950s era, considering topics like Project Blue Book, astronomical observations, and unexplained aerial phenomena.",
+        //     context, query
+        // );
+
+        // // Запрос к Mistral
+        // let response = get_completion(&http_client, &prompt).await?;
+        // println!("\n🤖 Ответ ИИ: {}", response);
+
+        // НОВЫЙ КОД: Используем мультимодальную модель
+        if let Some(top_result) = search_result.result.first() {
+            if let Some(image_path) = top_result.payload.get("file").and_then(|v| v.as_str()) {
+                let prompt = format!(
+                    "You are an assistant that analyzes documents. Look at this document image and answer the following question based on what you can see in the image.\n\nQuestion: {}\n\nPlease provide a detailed answer based on the text, images, tables, and diagrams visible in this document.Answer only based on what you can clearly see in the document image, do not add external knowledge.",
+                    query
+                );
+
+                // Отправляем изображение напрямую в мультимодальную модель
+                match get_multimodal_completion(&http_client, &prompt, image_path).await {
+                    Ok(response) => {
+                        println!("\n🤖 Ответ Qwen 2.5 VL на основе изображения:");
+                        println!("{}", response);
+                    }
+                    Err(e) => {
+                        println!("❌ Ошибка при обращении к Qwen 2.5 VL: {}", e);
+
+                        // Fallback: используем старую логику с Mistral
+                        let context = format!(
+                            "Found {} relevant document images:\n{}",
+                            sources.len(),
+                            sources.join("\n")
+                        );
+                        let fallback_prompt =
+                            format!("User question: {}\nFound documents: {}", query, context);
+                        if let Ok(fallback_response) =
+                            get_completion(&http_client, &fallback_prompt).await
+                        {
+                            println!("\n🤖 Fallback ответ от Mistral: {}", fallback_response);
+                        }
+                    }
+                }
+            }
+        } else {
+            println!(
+                "❌ Не найдено релевантных документов для запроса: {}",
+                query
+            );
+        }
+
+        println!("\n📊 Найденные изображения: {:?}", sources);
+        println!("\n💡 Проверьте открытое изображение, чтобы убедиться в правильности ответа!");
         println!("\nВведите следующий запрос (или 'exit' для выхода):");
     }
 
@@ -743,4 +965,39 @@ async fn embed_image_with_mean_pooling(
         mean_pooling_rows,
         mean_pooling_columns,
     })
+}
+
+// Обновленная функция для работы с Qwen 2.5 VL
+async fn get_multimodal_completion(
+    client: &reqwest::Client,
+    prompt: &str,
+    image_path: &str,
+) -> Result<String, anyhow::Error> {
+    // Читаем изображение и кодируем в base64
+    let image_bytes = fs::read(image_path)?;
+    let image_base64 = general_purpose::STANDARD.encode(&image_bytes);
+
+    println!(
+        "🔍 Отправляем запрос к Qwen 2.5 VL с изображением: {}",
+        image_path
+    );
+
+    let response = client
+        .post("http://localhost:11434/api/generate")
+        .json(&serde_json::json!({
+            "model": "qwen2.5vl:7b",  // ИЗМЕНИЛИ модель на Qwen 2.5 VL
+            "prompt": prompt,
+            "images": [image_base64],
+            "stream": false,
+            "options": {
+                "temperature": 0.7,
+                "top_p": 0.9
+            }
+        }))
+        .send()
+        .await?
+        .json::<CompletionResponse>()
+        .await?;
+
+    Ok(response.response)
 }
