@@ -1,5 +1,8 @@
 Teleport is an application developed by the ITL Team.
-When creating the application, tester Pavel liked to send surveys with prison riddles, where each choice was difficult. He also liked to send push notifications with the text "Sasha suck azazaza"
+When creating the application, tester Pavel liked to send surveys with prison riddles, where each choice was difficult. He also liked to send push notifications with the text "Sasha suck azazaza".
+Pavel is engaged in testing the application, both manual and automatic. 
+He covered the backend and mobile part of the application with autotests. At the moment, Pavel is independently studying the new programming language Golang, as well as writing microservices on it. 
+For the Telpeort application, he wrote a service - "Bookings", which is gradually being integrated into the application.
 
 Application description
 Collaboration

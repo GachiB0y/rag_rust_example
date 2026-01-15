@@ -1,5 +1,5 @@
 use embed_anything::config::TextEmbedConfig;
-use embed_anything::embeddings::embed::Embedder;
+use embed_anything::embeddings::embed::{Embedder, EmbeddingResult};
 use embed_anything::embeddings::local::colpali::{ColPaliEmbed, ColPaliEmbedder};
 use pdfium_render::prelude::*;
 use qdrant_client::qdrant::point_id::PointIdOptions;
@@ -14,6 +14,7 @@ use qdrant_client::{Payload, Qdrant};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::env;
 use std::{fs, path::Path, path::PathBuf};
 use tokio::io::{self, AsyncBufReadExt};
 // Функция для загрузки датасета UFO-ColPali с HuggingFace Hub
@@ -390,13 +391,21 @@ async fn main() -> Result<(), anyhow::Error> {
 
     // Step 3A: НОВЫЙ КОД - Загрузка и обработка UFO датасета
     // let image_paths = download_ufo_dataset(50).await?; // Загружаем 50 изображений
-    let image_paths = vec![
+    let file_paths = vec![
         "ufo_dataset/ufo_0000.jpg".to_string(),
         "ufo_dataset/ufo_0001.jpg".to_string(),
         "ufo_dataset/ufo_0228.jpg".to_string(),
+        "ufo_dataset/teleport.pdf".to_string(), // PDF файл
     ];
 
-    let mut points_to_upsert = Vec::new();
+    // Проверяем, что файлы существуют
+    for path in &file_paths {
+        if !std::path::Path::new(path).exists() {
+            println!("⚠️  Файл не найден: {}. Пропускаем.", path);
+            continue;
+        }
+    }
+
     let mut existing_hashes: Vec<(u64, String)> = Vec::new();
     // Загружаем кэш обработанных файлов
     let mut processed_cache = load_processed_cache()?;
@@ -428,89 +437,105 @@ async fn main() -> Result<(), anyhow::Error> {
         existing_hashes.len()
     );
 
-    let mut chunk_id = 0u64;
     let mut new_processed_hashes = Vec::new();
 
-    // Обработка изображений UFO датасета
-    for image_path in image_paths.iter() {
-        // Вычисляем хеш содержимого файла
-        let image_hash = match compute_sha256_file(image_path) {
-            Ok(hash) => hash,
-            Err(e) => {
-                println!("Ошибка при чтении файла {}: {}", image_path, e);
+    let mut points_to_upsert = Vec::new();
+    let mut chunk_id = 0u64;
+
+    // Обработка файлов (изображения + PDF)
+    for file_path in file_paths.iter() {
+        if !std::path::Path::new(file_path).exists() {
+            continue;
+        }
+
+        if file_path.ends_with(".pdf") {
+            // ОБРАБАТЫВАЕМ PDF С ПОМОЩЬЮ embed_anything
+            println!("🔄 Обрабатываем PDF файл!!: {}", file_path);
+            let pdf_points = process_pdf_with_embed_anything(
+                &embedder,
+                file_path,
+                &mut processed_cache,
+                &mut chunk_id,
+            )
+            .await?;
+            points_to_upsert.extend(pdf_points);
+        } else if file_path.ends_with(".jpg") || file_path.ends_with(".png") {
+            // Обрабатываем изображения (существующий код)
+            let image_hash = match compute_sha256_file(file_path) {
+                Ok(hash) => hash,
+                Err(e) => {
+                    println!("Ошибка при чтении файла {}: {}", file_path, e);
+                    continue;
+                }
+            };
+
+            let image_name = Path::new(file_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("unknown");
+
+            if processed_cache.contains(&image_hash) {
+                println!(
+                    "⏭️  Пропускаем уже обработанный файл: {} (в локальном кэше)",
+                    image_name
+                );
+                chunk_id += 1;
                 continue;
             }
-        };
 
-        let image_name = Path::new(image_path)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("unknown");
+            if existing_hashes.iter().any(|(_, hash)| hash == &image_hash) {
+                println!(
+                    "⏭️  Пропускаем уже обработанный файл: {} (в Qdrant)",
+                    image_name
+                );
+                processed_cache.insert(image_hash.clone());
+                chunk_id += 1;
+                continue;
+            }
 
-        // ПРОВЕРЯЕМ КЭШИРОВАНИЕ: пропускаем если уже обработан
-        if processed_cache.contains(&image_hash) {
+            let payload: Payload = serde_json::json!({
+                "file": file_path.clone(),
+                "image_name": image_name,
+                "image_id": chunk_id,
+                "hash": image_hash.clone(),
+                "dataset": "image-colpali",
+            })
+            .try_into()?;
+
+            println!("🔄 Обрабатываем изображение: {}", image_name);
+
+            let start_time = std::time::Instant::now();
+            let embeddings: Embeddings =
+                embed_image_with_mean_pooling(&embedder, file_path).await?;
+            let processing_time = start_time.elapsed();
+
             println!(
-                "⏭️  Пропускаем уже обработанный файл: {} (в локальном кэше)",
-                image_name
+                "⏱️  Время обработки {}: {:.2?}",
+                image_name, processing_time
             );
+
+            let mut named_vectors = NamedVectors::default();
+            named_vectors = named_vectors
+                .add_vector("original", Vector::new_multi(embeddings.original))
+                .add_vector(
+                    "mean_pooling_rows",
+                    Vector::new_multi(embeddings.mean_pooling_rows),
+                )
+                .add_vector(
+                    "mean_pooling_columns",
+                    Vector::new_multi(embeddings.mean_pooling_columns),
+                );
+
+            let vectors = Vectors {
+                vectors_options: Some(qdrant_client::qdrant::vectors::VectorsOptions::Vectors(
+                    named_vectors,
+                )),
+            };
+
+            points_to_upsert.push(PointStruct::new(chunk_id, vectors, payload));
+            new_processed_hashes.push(image_hash);
             chunk_id += 1;
-            continue;
         }
-
-        if existing_hashes.iter().any(|(_, hash)| hash == &image_hash) {
-            println!(
-                "⏭️  Пропускаем уже обработанный файл: {} (в Qdrant)",
-                image_name
-            );
-            // Добавляем в локальный кэш, чтобы в следующий раз не проверять Qdrant
-            processed_cache.insert(image_hash);
-            chunk_id += 1;
-            continue;
-        }
-
-        let payload: Payload = serde_json::json!({
-            "file": image_path.clone(),
-            "image_name": image_name,
-            "image_id": chunk_id,
-            "hash": image_hash.clone(),
-            "dataset": "ufo-ColPali",
-        })
-        .try_into()?;
-
-        println!("🔄 Обрабатываем изображение: {}", image_name);
-
-        // Измеряем время обработки
-        let start_time = std::time::Instant::now();
-        let embeddings: Embeddings = embed_image_with_mean_pooling(&embedder, image_path).await?;
-        let processing_time = start_time.elapsed();
-
-        println!(
-            "⏱️  Время обработки {}: {:.2?}",
-            image_name, processing_time
-        );
-
-        let mut named_vectors = NamedVectors::default();
-        named_vectors = named_vectors
-            .add_vector("original", Vector::new_multi(embeddings.original))
-            .add_vector(
-                "mean_pooling_rows",
-                Vector::new_multi(embeddings.mean_pooling_rows),
-            )
-            .add_vector(
-                "mean_pooling_columns",
-                Vector::new_multi(embeddings.mean_pooling_columns),
-            );
-
-        let vectors = Vectors {
-            vectors_options: Some(qdrant_client::qdrant::vectors::VectorsOptions::Vectors(
-                named_vectors,
-            )),
-        };
-
-        points_to_upsert.push(PointStruct::new(chunk_id, vectors, payload));
-        new_processed_hashes.push(image_hash);
-
-        chunk_id += 1;
     }
 
     // Загрузка данных в Qdrant
@@ -532,98 +557,6 @@ async fn main() -> Result<(), anyhow::Error> {
     } else {
         println!("ℹ️  Нет новых изображений для обработки - все уже в базе!");
     }
-
-    // Step 3B: СТАРЫЙ КОД PDF - ЗАКОММЕНТИРОВАН
-    /*
-    // Step 3: Загрузка и обработка PDF-файлов
-    let pdf_files = vec![
-        "documents/teleport_info.pdf",
-        "documents/take_short_info.pdf",
-    ];
-    let mut points_to_upsert = Vec::new();
-    let mut existing_hashes: Vec<(u64, String)> = Vec::new();
-
-    let scroll_result = qdrant_client
-        .scroll(
-            ScrollPointsBuilder::new(collection_name)
-                .limit(100)
-                .with_payload(true),
-        )
-        .await?;
-    let points = scroll_result
-        .result
-        .into_iter()
-        .filter_map(|point| {
-            let id = match point.id?.point_id_options? {
-                PointIdOptions::Num(num) => num,
-                _ => return None,
-            };
-            let hash = point.payload.get("hash")?.as_str()?.to_string();
-            Some((id, hash))
-        })
-        .collect::<Vec<_>>();
-    existing_hashes.extend(points);
-
-    // Инициализация конфигурации для эмбеддинга
-    let config = TextEmbedConfig {
-        chunk_size: Some(0), // Для изображений не применимо
-        batch_size: Some(1),
-        ..Default::default()
-    };
-
-    let mut chunk_id = 0u64;
-    for pdf_path in pdf_files.iter() {
-        let pages = convert_pdf_to_images(pdf_path).await?;
-        let file_hash = compute_sha256(pdf_path);
-
-        for (page_index, page_image) in pages.iter().enumerate() {
-            let page_hash = compute_sha256(&format!("{}_{}", file_hash, page_index));
-
-            let payload: Payload = serde_json::json!({
-                "file": pdf_path.to_string(),
-                "page_index": page_index,
-                "hash": page_hash.clone(),
-            })
-            .try_into()?;
-
-            if !existing_hashes.iter().any(|(_, hash)| hash == &page_hash) {
-                let embeddings: Embeddings =
-                    embed_image_with_mean_pooling(&embedder, &page_image).await?;
-
-                let mut named_vectors = NamedVectors::default();
-                named_vectors = named_vectors
-                    .add_vector("original", Vector::new_multi(embeddings.original))
-                    .add_vector(
-                        "mean_pooling_rows",
-                        Vector::new_multi(embeddings.mean_pooling_rows),
-                    )
-                    .add_vector(
-                        "mean_pooling_columns",
-                        Vector::new_multi(embeddings.mean_pooling_columns),
-                    );
-
-                let vectors = Vectors {
-                    vectors_options: Some(qdrant_client::qdrant::vectors::VectorsOptions::Vectors(
-                        named_vectors,
-                    )),
-                };
-
-                points_to_upsert.push(PointStruct::new(chunk_id, vectors, payload));
-            }
-
-            chunk_id += 1;
-        }
-    }
-    */
-
-    // Загрузка данных в Qdrant
-    // if !points_to_upsert.is_empty() {
-    //     println!("Загружаем {} точек в Qdrant...", points_to_upsert.len());
-    //     qdrant_client
-    //         .upsert_points(UpsertPointsBuilder::new(collection_name, points_to_upsert))
-    //         .await?;
-    //     println!("Данные успешно загружены в Qdrant!");
-    // }
 
     // Step 4: CLI для обработки запросов
     println!("\n=== UFO-ColPali RAG система готова! ===");
@@ -690,35 +623,6 @@ async fn main() -> Result<(), anyhow::Error> {
             )
             .await?;
 
-        // Формирование результатов
-        // let mut sources = Vec::new();
-        // let context = search_result
-        //     .result
-        //     .iter()
-        //     .map(|point| {
-        //         let image_name = point
-        //             .payload
-        //             .get("image_name")
-        //             .and_then(|v| v.as_str())
-        //             .map_or("unknown".to_string(), |s| s.to_string());
-        //         let score = point.score;
-        //         sources.push(format!("{} (score: {:.4})", image_name, score));
-        //         format!("Image: {} (relevance: {:.4})", image_name, score)
-        //     })
-        //     .collect::<Vec<_>>()
-        //     .join("\n");
-
-        // let prompt = format!(
-        //     "You are an assistant that analyzes UFO-related images and documents.\n\nRelevant images found:\n{}\n\nUser question: {}\n\nBased on the found images, provide information about UFO sightings and related phenomena.",
-        //     context, query
-        // );
-
-        // // Запрос к Mistral
-        // let response = get_completion(&http_client, &prompt).await?;
-        // println!("\nОтвет: {}", response);
-        // println!("Найденные изображения: {:?}", sources);
-        // println!("\nВведите следующий запрос (или 'exit' для выхода):");
-
         let mut sources = Vec::new();
         println!("\n🔍 Найденные релевантные изображения:");
 
@@ -742,89 +646,83 @@ async fn main() -> Result<(), anyhow::Error> {
             println!("   Путь: {}", image_path);
         }
 
-        // // Показываем топ результат пользователю
-        // if let Some(top_result) = search_result.result.first() {
-        //     if let Some(image_path) = top_result.payload.get("file").and_then(|v| v.as_str()) {
-        //         println!("\n📖 Открываю наиболее релевантную страницу...");
-
-        //         // Открываем изображение в системном просмотрщике (macOS)
-        //         let output = std::process::Command::new("open").arg(image_path).output();
-
-        //         match output {
-        //             Ok(_) => println!("✅ Изображение открыто: {}", image_path),
-        //             Err(e) => println!("❌ Не удалось открыть изображение: {}", e),
-        //         }
-
-        //         // Копируем результаты в папку для удобства
-        //         let result_dir = PathBuf::from("search_results");
-        //         tokio::fs::create_dir_all(&result_dir).await?;
-
-        //         for (i, point) in search_result.result.iter().take(3).enumerate() {
-        //             if let Some(src_path) = point.payload.get("file").and_then(|v| v.as_str()) {
-        //                 if let Some(img_name) =
-        //                     point.payload.get("image_name").and_then(|v| v.as_str())
-        //                 {
-        //                     let dest_path =
-        //                         result_dir.join(format!("result_{}_{}", i + 1, img_name));
-        //                     if let Err(e) = tokio::fs::copy(src_path, &dest_path).await {
-        //                         println!("   Не удалось скопировать {}: {}", src_path, e);
-        //                     } else {
-        //                         println!("   📋 Скопировано в: {}", dest_path.display());
-        //                     }
-        //                 }
-        //             }
-        //         }
-        //     }
-        // }
-
-        // // Формируем context для LLM с информацией о найденных изображениях
-        // let context = format!(
-        //     "Found {} relevant document images based on visual similarity:\n{}",
-        //     sources.len(),
-        //     sources.join("\n")
-        // );
-
-        // let prompt = format!(
-        //     "You are an assistant analyzing historical UFO documents. Based on visual similarity search in a UFO document database, I found these relevant pages:\n\n{}\n\nUser question: {}\n\nNote: These document pages were found as visually most similar to your query. The first result has the highest relevance score. Please provide analysis based on what would typically be found in such historical UFO documents from the 1950s era, considering topics like Project Blue Book, astronomical observations, and unexplained aerial phenomena.",
-        //     context, query
-        // );
-
-        // // Запрос к Mistral
-        // let response = get_completion(&http_client, &prompt).await?;
-        // println!("\n🤖 Ответ ИИ: {}", response);
-
         // НОВЫЙ КОД: Используем мультимодальную модель
+        // В части отображения результатов
         if let Some(top_result) = search_result.result.first() {
-            if let Some(image_path) = top_result.payload.get("file").and_then(|v| v.as_str()) {
-                let prompt = format!(
-                    "You are an assistant that analyzes documents. Look at this document image and answer the following question based on what you can see in the image.\n\nQuestion: {}\n\nPlease provide a detailed answer based on the text, images, tables, and diagrams visible in this document.Answer only based on what you can clearly see in the document image, do not add external knowledge.",
-                    query
-                );
+            let file_path = top_result
+                .payload
+                .get("file")
+                .and_then(|v| v.as_str())
+                .map_or("unknown", |v| v);
 
-                // Отправляем изображение напрямую в мультимодальную модель
-                match get_multimodal_completion(&http_client, &prompt, image_path).await {
-                    Ok(response) => {
-                        println!("\n🤖 Ответ Qwen 2.5 VL на основе изображения:");
-                        println!("{}", response);
-                    }
-                    Err(e) => {
-                        println!("❌ Ошибка при обращении к Qwen 2.5 VL: {}", e);
+            let display_name = if let Some(page_num) = top_result.payload.get("page_number") {
+                // Это PDF страница
+                let page_number = page_num.as_integer().unwrap_or(0);
+                format!(
+                    "{} (страница {})",
+                    Path::new(file_path).file_name().unwrap().to_str().unwrap(),
+                    page_number
+                )
+            } else {
+                // Это обычное изображение
+                top_result
+                    .payload
+                    .get("image_name")
+                    .and_then(|v| v.as_str())
+                    .map_or("unknown", |v| v)
+                    .to_string()
+            };
 
-                        // Fallback: используем старую логику с Mistral
-                        let context = format!(
-                            "Found {} relevant document images:\n{}",
-                            sources.len(),
-                            sources.join("\n")
-                        );
-                        let fallback_prompt =
-                            format!("User question: {}\nFound documents: {}", query, context);
-                        if let Ok(fallback_response) =
-                            get_completion(&http_client, &fallback_prompt).await
-                        {
-                            println!("\n🤖 Fallback ответ от Mistral: {}", fallback_response);
-                        }
-                    }
+            println!(
+                "\n📖 Анализирую наиболее релевантную страницу: {}",
+                display_name
+            );
+
+            // Для PDF страниц можем сохранить base64 изображение во временный файл
+            let temp_image_path = if let Some(base64_img) = top_result.payload.get("base64_image") {
+                if let Some(base64_str) = base64_img.as_str() {
+                    let decoded = general_purpose::STANDARD.decode(base64_str)?;
+                    let temp_path = format!(
+                        "temp_page_{}.png",
+                        top_result
+                            .payload
+                            .get("page_id")
+                            .and_then(|v| v.as_integer())
+                            .unwrap_or(0)
+                    );
+                    std::fs::write(&temp_path, decoded)?;
+                    Some(temp_path)
+                } else {
+                    None
                 }
+            } else {
+                None
+            };
+
+            let image_for_analysis = temp_image_path
+                .as_ref()
+                .map(|s| s.as_str())
+                .unwrap_or(file_path);
+
+            // Отправляем в мультимодальную модель
+            let prompt = format!(
+                "You are an assistant that analyzes documents. Look at this document page and answer the following question based on what you can see.\n\nQuestion: {}\n\nPlease provide a detailed answer based on the text, images, tables, and diagrams visible in this document page.",
+                query
+            );
+
+            match get_multimodal_completion(&http_client, &prompt, image_for_analysis).await {
+                Ok(response) => {
+                    println!("\n🤖 Ответ Qwen 2.5 VL на основе документа:");
+                    println!("{}", response);
+                }
+                Err(e) => {
+                    println!("❌ Ошибка при обращении к Qwen 2.5 VL: {}", e);
+                }
+            }
+
+            // Удаляем временный файл
+            if let Some(temp_path) = temp_image_path {
+                let _ = std::fs::remove_file(temp_path);
             }
         } else {
             println!(
@@ -1000,4 +898,193 @@ async fn get_multimodal_completion(
         .await?;
 
     Ok(response.response)
+}
+
+async fn process_pdf_with_embed_anything(
+    embedder: &ColPaliEmbedder,
+    _pdf_path: &str, // Игнорируем переданный путь
+    processed_cache: &mut HashSet<String>,
+    chunk_id: &mut u64,
+) -> Result<Vec<PointStruct>, anyhow::Error> {
+    println!("🔄 Обрабатываем все PDF файлы в директории ufo_dataset/");
+
+    // Ищем все PDF файлы в директории ufo_dataset
+    let directory = PathBuf::from("ufo_dataset");
+    let pdf_files: Vec<PathBuf> = std::fs::read_dir(&directory)?
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let path = entry.path();
+            if path.extension()? == "pdf" {
+                Some(path)
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    if pdf_files.is_empty() {
+        println!("❌ Не найдено PDF файлов в директории ufo_dataset/");
+        return Ok(Vec::new());
+    }
+
+    println!("📁 Найдено {} PDF файлов:", pdf_files.len());
+    for pdf_file in &pdf_files {
+        println!("   - {}", pdf_file.display());
+    }
+
+    let mut all_file_embed_data = Vec::new();
+    let mut points = Vec::new();
+
+    // Обрабатываем каждый PDF файл отдельно
+    for pdf_file in pdf_files {
+        let pdf_path_str = pdf_file.to_string_lossy();
+        println!("\n🔄 Обрабатываем PDF: {}", pdf_path_str);
+
+        // Проверяем кэш для этого файла
+        let pdf_hash = compute_sha256_file(&pdf_path_str)?;
+        println!("Debug: Хеш PDF файла: {}", pdf_hash);
+        if processed_cache.contains(&pdf_hash) {
+            println!("⏭️  Пропускаем уже обработанный PDF: {}", pdf_path_str);
+            continue;
+        }
+
+        // Обрабатываем файл с batch_size=1
+        let start_time = std::time::Instant::now();
+
+        match embedder.embed_file(pdf_file.clone(), 1) {
+            Ok(embedding_data) => {
+                let processing_time = start_time.elapsed();
+                println!(
+                    "✅ Успешно обработан {}: {} страниц за {:.2?}",
+                    pdf_path_str,
+                    embedding_data.len(),
+                    processing_time
+                );
+
+                // Обрабатываем каждую страницу PDF
+                for (page_index, embed_data) in embedding_data.iter().enumerate() {
+                    let empty_metadata = HashMap::new();
+                    let metadata = embed_data.metadata.as_ref().unwrap_or(&empty_metadata);
+
+                    let page_number = page_index as u32;
+                    let base64_image = metadata.get("image").cloned().unwrap_or_default();
+
+                    let payload: Payload = serde_json::json!({
+                        "file": pdf_path_str,
+                        "page_number": page_number,
+                        "image_name": format!("{}_page_{}",
+                            pdf_file.file_stem().unwrap().to_str().unwrap(),
+                            page_number),
+                        "page_id": *chunk_id,
+                        "hash": format!("{}_{}", pdf_hash, page_number),
+                        "dataset": "pdf-colpali",
+                        "base64_image": base64_image,
+                    })
+                    .try_into()?;
+
+                    // Обрабатываем эмбеддинги
+                    let raw_embeddings = match &embed_data.embedding {
+                        EmbeddingResult::MultiVector(multi_vec) => multi_vec.clone(),
+                        _ => {
+                            println!(
+                                "⚠️  Неожиданный тип эмбеддинга для страницы {}",
+                                page_number
+                            );
+                            continue;
+                        }
+                    };
+
+                    let embeddings = apply_mean_pooling_to_vectors(&raw_embeddings)?;
+
+                    let mut named_vectors = NamedVectors::default();
+                    named_vectors = named_vectors
+                        .add_vector("original", Vector::new_multi(embeddings.original))
+                        .add_vector(
+                            "mean_pooling_rows",
+                            Vector::new_multi(embeddings.mean_pooling_rows),
+                        )
+                        .add_vector(
+                            "mean_pooling_columns",
+                            Vector::new_multi(embeddings.mean_pooling_columns),
+                        );
+
+                    let vectors = Vectors {
+                        vectors_options: Some(
+                            qdrant_client::qdrant::vectors::VectorsOptions::Vectors(named_vectors),
+                        ),
+                    };
+
+                    points.push(PointStruct::new(*chunk_id, vectors, payload));
+                    *chunk_id += 1;
+                }
+
+                // Добавляем файл в кэш после успешной обработки
+                processed_cache.insert(pdf_hash);
+                all_file_embed_data.extend(embedding_data);
+            }
+            Err(e) => {
+                println!("❌ Ошибка при обработке файла {}: {}", pdf_path_str, e);
+                continue; // Продолжаем с следующим файлом
+            }
+        }
+    }
+
+    println!("\n✅ Обработка PDF завершена:");
+    // println!("   Всего файлов обработано: {}", pdf_files.len());
+    println!("   Всего страниц добавлено: {}", points.len());
+
+    Ok(points)
+}
+// ДОБАВЛЯЕМ: Функция для применения mean pooling к векторам
+fn apply_mean_pooling_to_vectors(raw_embeddings: &[Vec<f32>]) -> Result<Embeddings, anyhow::Error> {
+    let x_patches = 32;
+    let y_patches = 32;
+    let dim = raw_embeddings.get(0).map(|v| v.len()).unwrap_or(128);
+
+    // Если векторов меньше, чем ожидается, используем их как есть
+    if raw_embeddings.len() < x_patches * y_patches {
+        return Ok(Embeddings {
+            original: raw_embeddings.to_vec(),
+            mean_pooling_rows: raw_embeddings.to_vec(),
+            mean_pooling_columns: raw_embeddings.to_vec(),
+        });
+    }
+
+    let image_embeddings = &raw_embeddings[..x_patches * y_patches];
+    let mut rows = vec![vec![0.0; dim]; x_patches];
+    let mut cols = vec![vec![0.0; dim]; y_patches];
+
+    // Mean pooling по строкам и столбцам
+    for i in 0..x_patches {
+        for j in 0..y_patches {
+            let idx = i * y_patches + j;
+            if idx < image_embeddings.len() && image_embeddings[idx].len() >= dim {
+                for k in 0..dim {
+                    rows[i][k] += image_embeddings[idx][k] / y_patches as f32;
+                    cols[j][k] += image_embeddings[idx][k] / x_patches as f32;
+                }
+            }
+        }
+    }
+
+    // Добавляем специальные токены, если есть
+    let special_tokens = if raw_embeddings.len() > x_patches * y_patches {
+        &raw_embeddings[x_patches * y_patches..]
+    } else {
+        &[]
+    };
+
+    let mut mean_pooling_rows = rows;
+    let mut mean_pooling_columns = cols;
+
+    for token in special_tokens {
+        mean_pooling_rows.push(token.clone());
+        mean_pooling_columns.push(token.clone());
+    }
+
+    Ok(Embeddings {
+        original: raw_embeddings.to_vec(),
+        mean_pooling_rows,
+        mean_pooling_columns,
+    })
 }

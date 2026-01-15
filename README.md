@@ -189,3 +189,17 @@ cargo run --example second_example
 ```bash
 cargo run --example first_example
 ```
+
+## ВАЖНО установить Poppler чтобы пакет anything_embeding смог обрабатывать pdf
+
+# Установите Poppler
+
+```bash
+brew install poppler
+```
+
+# Проверьте установку
+
+```bash
+which pdftoppm
+```
